@@ -72,6 +72,23 @@ import { myTts } from './my-tts';
 export default withDemowright(defineConfig({ ... }), { tts: myTts });
 ```
 
+### Caching between runs
+
+Narration audio is kept in `<outputDir>/tts-cache`, so unchanged text isn't generated
+again on the next run. This applies to URL templates and the built-in Gemini and
+espeak-ng voices. Function providers are only cached for the current process, unless
+they have a `cacheKey` naming everything else that affects the audio:
+
+```ts
+import type { TtsFunction } from "demowright";
+
+const myTts: TtsFunction = async (text) => { /* ... */ };
+myTts.cacheKey = "openai/tts-1/alloy"; // change it with the model or voice
+```
+
+Delete the `tts-cache` directory to generate everything again, for example after changing
+the voice behind an unchanged URL. Set `QA_HUD_TTS_CACHE=0` to turn the disk cache off.
+
 ### Local espeak-ng via child_process
 
 Zero-cost, works offline, no API key:

@@ -3,7 +3,8 @@
  *
  * Injected via addInitScript. Monkey-patches AudioContext so that all audio
  * routed to ctx.destination gets tapped by a ScriptProcessorNode.
- * PCM float32 chunks are sent to Node via page.exposeFunction('__qaHudAudioChunk').
+ * PCM float32 chunks are sent to Node, base64-encoded, via
+ * page.exposeFunction('__qaHudAudioChunk').
  * Part of the demowright video overlay toolkit.
  */
 
@@ -18,6 +19,19 @@ function audioCaptureMain() {
   const BUFFER_SIZE = 4096;
   // ~-80 dBFS; below this a buffer is treated as silence and not forwarded
   const SILENCE_THRESHOLD = 1e-4;
+
+  // base64 of the raw float32 samples: exact, and far cheaper to serialize
+  // than an array of numbers. Keep btoa from before any page code runs.
+  const toBase64 = window.btoa.bind(window);
+  function encodeSamples(samples: Float32Array): string {
+    const bytes = new Uint8Array(samples.buffer);
+    let binary = "";
+    // Slice to stay below the engine's limit on call arguments
+    for (let i = 0; i < bytes.length; i += 0x2000) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x2000) as any);
+    }
+    return toBase64(binary);
+  }
 
   // Immediately patch AudioNode.prototype.connect BEFORE any AudioContext is created.
   // We'll intercept connections to any AudioDestinationNode and insert our tap.
@@ -65,7 +79,7 @@ function audioCaptureMain() {
           interleaved[i * 2] = left[i];
           interleaved[i * 2 + 1] = right[i];
         }
-        send(Array.from(interleaved), ctx.sampleRate);
+        send(encodeSamples(interleaved), ctx.sampleRate);
       }
     };
 

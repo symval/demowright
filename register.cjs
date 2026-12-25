@@ -6,7 +6,8 @@
  * Patches Browser.newContext() to automatically inject demowright.
  *
  * Config via env vars: QA_HUD=0, QA_HUD_CURSOR=0, QA_HUD_KEYBOARD=0,
- *   QA_HUD_DELAY=200, QA_HUD_CURSOR_STYLE=dot, QA_HUD_KEY_FADE=2000
+ *   QA_HUD_DELAY=200, QA_HUD_CURSOR_STYLE=dot, QA_HUD_KEY_FADE=2000,
+ *   QA_HUD_VIDEO_PRESET=fast, QA_HUD_VIDEO_CRF=28
  */
 "use strict";
 
@@ -64,6 +65,53 @@ if (process.env.QA_HUD === "0") {
       await applyHudToContext(context);
       return context;
     };
+  }
+
+  // Number from an env var; 0 is a valid value, blank or invalid is not.
+  function numberFromEnv(name, fallback) {
+    const raw = process.env[name];
+    if (raw === undefined || raw.trim() === "") return fallback;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : fallback;
+  }
+
+  // Built-in espeak-ng voice, or false when it isn't installed. Resolved once
+  // per process.
+  let espeakTtsPromise = null;
+  function getEspeakTts() {
+    if (!espeakTtsPromise) espeakTtsPromise = createEspeakTts().catch(() => false);
+    return espeakTtsPromise;
+  }
+
+  async function createEspeakTts() {
+    const { execFile } = require("node:child_process");
+    const { cpus } = require("node:os");
+    const run = (args) => new Promise((resolve, reject) => {
+      const child = execFile("espeak-ng", args, { encoding: "buffer", maxBuffer: 10 * 1024 * 1024 },
+        (error, stdout) => (error ? reject(error) : resolve(stdout)));
+      child.stdin.on("error", () => {});
+      child.stdin.end();
+    });
+
+    const version = (await run(["--version"])).toString().trim();
+
+    // Leave a core free: narration may be generated while a video is recorded
+    let slots = Math.max(1, cpus().length - 1);
+    const waiting = [];
+    const voiceArgs = ["-s", "160", "-p", "50"];
+    async function espeakTts(text) {
+      if (slots > 0) slots--;
+      else await new Promise((resolve) => waiting.push(resolve));
+      try {
+        return await run(["--stdout", ...voiceArgs, text]);
+      } finally {
+        const next = waiting.shift();
+        if (next) next();
+        else slots++;
+      }
+    }
+    espeakTts.cacheKey = JSON.stringify(["espeak-ng", version, voiceArgs]);
+    return espeakTts;
   }
 
   let applyHudCache = null;
@@ -126,21 +174,11 @@ if (process.env.QA_HUD === "0") {
           hdr.writeUInt32LE(pcm.length, 40);
           return Buffer.concat([hdr, pcm]);
         };
+        tts.cacheKey = "gemini/gemini-2.5-flash-preview-tts/Kore";
       }
 
       // Fallback: espeak-ng (free, no API key needed)
-      if (!tts) {
-        try {
-          const { execFileSync } = require("node:child_process");
-          execFileSync("espeak-ng", ["--version"], { stdio: "ignore" });
-          tts = async function espeakTts(text) {
-            const wav = execFileSync("espeak-ng", [
-              "--stdout", "-s", "160", "-p", "50", text,
-            ], { maxBuffer: 10 * 1024 * 1024 });
-            return wav;
-          };
-        } catch { /* espeak-ng not installed — skip */ }
-      }
+      if (!tts) tts = await getEspeakTts();
 
       // Output directory
       const outputDir = process.env.QA_HUD_OUTPUT_DIR || ".demowright";
@@ -160,13 +198,17 @@ if (process.env.QA_HUD === "0") {
         cursor: process.env.QA_HUD_CURSOR !== "0",
         keyboard: process.env.QA_HUD_KEYBOARD !== "0",
         cursorStyle: process.env.QA_HUD_CURSOR_STYLE || "default",
-        keyFadeMs: Number(process.env.QA_HUD_KEY_FADE) || 1500,
-        actionDelay: Number(process.env.QA_HUD_DELAY) || 120,
+        keyFadeMs: numberFromEnv("QA_HUD_KEY_FADE", 1500),
+        actionDelay: numberFromEnv("QA_HUD_DELAY", 120),
         tts,
         audio,
         outputDir,
+        videoPreset: process.env.QA_HUD_VIDEO_PRESET || undefined,
+        videoCrf: numberFromEnv("QA_HUD_VIDEO_CRF", undefined),
       };
-      await applyHudCache(context, opts);
+      // Playwright's own contexts may render in the background while the next
+      // test runs; browser.close() waits for whatever is left.
+      await applyHudCache(context, opts, { deferRender: true });
     } catch (e) {
       console.warn("[demowright] Failed to apply HUD:", e.message);
     }

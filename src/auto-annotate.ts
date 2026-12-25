@@ -17,8 +17,9 @@
  */
 import type { test as testType } from "@playwright/test";
 
-export function installAutoAnnotate(test: typeof testType): void {
-  test.beforeEach(async ({ page }, testInfo) => {
+// The parameter isn't called `test`: the generated declaration would then refer to itself
+export function installAutoAnnotate(testObject: typeof testType): void {
+  testObject.beforeEach(async ({ page }, testInfo) => {
     const { annotate } = await import("./helpers.js");
     const title = testInfo.titlePath.length > 1
       ? testInfo.titlePath.join(" › ")

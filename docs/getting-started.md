@@ -58,6 +58,8 @@ All fields on `QaHudOptions` are optional — sensible defaults are built in.
 | `actionDelay`  | `number`                                   | `120`       | Delay after each action (ms)       |
 | `audio`        | `false \| string`                          | `false`     | Path to save WAV file              |
 | `tts`          | `TtsProvider`                              | `false`     | TTS provider for `narrate()`       |
+| `videoPreset`  | `string`                                   | `'veryfast'` | x264 preset for rendered MP4s     |
+| `videoCrf`     | `number`                                   | `25`        | x264 CRF (lower = better, larger)  |
 
 ## Environment Variables
 
@@ -72,6 +74,29 @@ When using [Method 2](#method-2-cli-flag) or [Method 1](#method-1-config-helper-
 | `QA_HUD_CURSOR_STYLE` | Override `cursorStyle` (`dot`, `crosshair`)  |
 | `QA_HUD_KEY_FADE`     | Override `keyFadeMs` (e.g. `2000`)           |
 | `QA_HUD_TTS`          | TTS URL template (`%s` is replaced by text)  |
+| `QA_HUD_TTS_CACHE`    | Set to `0` to not keep TTS audio on disk     |
+| `QA_HUD_VIDEO_PRESET` | Override `videoPreset` (e.g. `fast`)         |
+| `QA_HUD_VIDEO_CRF`    | Override `videoCrf` (e.g. `28`)              |
+
+## When MP4s Are Ready
+
+With Methods 1 and 2, the MP4 of a finished test is encoded in the background while
+the next test runs. The run waits for the remaining videos before it ends, unless you
+interrupt it. To read one earlier, for example in `test.afterAll()`, wait for it:
+
+```ts
+import { flushRenders } from "demowright";
+
+test.afterAll(async () => {
+  await flushRenders();
+  // MP4s of the tests in this file exist now
+});
+```
+
+If a test closes a context itself, or with Methods 3 and 4, `context.close()` waits for
+the MP4. When a context recorded several pages, the first is saved as `<name>.mp4` and
+the others as `<name>-2.mp4`, `<name>-3.mp4`, and so on. A later page without any
+sound while it was open gets no MP4.
 
 ## How It Works
 

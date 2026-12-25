@@ -3,6 +3,13 @@ import { defineConfig } from "@playwright/test";
 import { withDemowright } from "../../../src/config.js";
 
 export default withDemowright(
-  defineConfig({ testDir: ".", testMatch: "*.fixture.ts", workers: 1, use: { browserName: "chromium" } }),
+  defineConfig({
+    testDir: ".",
+    testMatch: "*.fixture.ts",
+    // Playwright empties outputDir on start — don't share it with the parent run
+    outputDir: "../../../test-results/register-child",
+    workers: 1,
+    use: { browserName: "chromium" },
+  }),
   { actionDelay: 0 },
 );

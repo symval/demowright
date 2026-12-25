@@ -39,6 +39,10 @@ export function withDemowright(
     process.env.QA_HUD_CURSOR_STYLE = opts.cursorStyle;
   if (opts.keyFadeMs !== defaultOptions.keyFadeMs)
     process.env.QA_HUD_KEY_FADE = String(opts.keyFadeMs);
+  if (opts.videoPreset !== defaultOptions.videoPreset)
+    process.env.QA_HUD_VIDEO_PRESET = opts.videoPreset;
+  if (opts.videoCrf !== defaultOptions.videoCrf)
+    process.env.QA_HUD_VIDEO_CRF = String(opts.videoCrf);
   if (typeof opts.tts === "string") process.env.QA_HUD_TTS = opts.tts;
   // Functions can't go through env vars; store them process-globally instead.
   // register.cjs picks this up in each worker (the config is re-evaluated there).
