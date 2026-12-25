@@ -9,3 +9,8 @@ for (const text of ["Short.", "A noticeably longer narration."]) {
     await createVideoScript().segment(text, async () => {}).render(page, { baseName: "same-name" });
   });
 }
+
+// Playwright before 1.45 starts such a timer when it stops a worker
+if (process.env.FORCED_EXIT_MS) {
+  test.afterAll(() => { setTimeout(() => process.exit(0), Number(process.env.FORCED_EXIT_MS)); });
+}

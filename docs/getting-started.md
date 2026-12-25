@@ -81,8 +81,8 @@ When using [Method 2](#method-2-cli-flag) or [Method 1](#method-1-config-helper-
 ## When MP4s Are Ready
 
 With Methods 1 and 2, the MP4 of a finished test is encoded in the background while
-the next test runs. All of them are complete when the run ends. To read one earlier,
-for example in `test.afterAll()`, wait for it:
+the next test runs. The run waits for the remaining videos before it ends, unless you
+interrupt it. To read one earlier, for example in `test.afterAll()`, wait for it:
 
 ```ts
 import { flushRenders } from "demowright";

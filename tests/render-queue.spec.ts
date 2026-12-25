@@ -88,23 +88,30 @@ test("every page of a context gets its own video", async ({ browser }, testInfo)
   expect(readdirSync(join(outDir, "tmp"))).toEqual([]);
 });
 
-test("the next test starts while the previous video renders", async ({}, testInfo) => {
-  test.setTimeout(60_000);
+const childOutDir = ".demowright/render-queue-test";
+
+/** Run the two recorded tests of the child config. Throws if that run fails. */
+function runChildTests(testInfo: TestInfo, ffmpegMs: number, env: Record<string, string> = {}) {
   const logPath = testInfo.outputPath("ffmpeg.log");
   const testLog = testInfo.outputPath("tests.log");
-  const outDir = ".demowright/render-queue-test";
-  rmSync(outDir, { recursive: true, force: true });
+  rmSync(childOutDir, { recursive: true, force: true });
   const cli = createRequire(import.meta.url).resolve("@playwright/test/cli");
-  // Throws (and fails this test) if the child run fails
   execFileSync(process.execPath, [cli, "test", "--config", "tests/fixtures/render-queue/playwright.config.ts"], {
     stdio: "pipe",
     env: {
       ...process.env,
       NODE_OPTIONS: "",
-      PATH: fakeBin(testInfo.outputPath("bin"), fakeFfmpeg(logPath, 4000)),
+      PATH: fakeBin(testInfo.outputPath("bin"), fakeFfmpeg(logPath, ffmpegMs)),
       TEST_LOG: testLog,
+      ...env,
     },
   });
+  return { logPath, testLog };
+}
+
+test("the next test starts while the previous video renders", async ({}, testInfo) => {
+  test.setTimeout(60_000);
+  const { logPath, testLog } = runChildTests(testInfo, 4000);
 
   const runs = readRuns(logPath);
   const starts = readFileSync(testLog, "utf-8").trim().split("\n").map(Number);
@@ -117,7 +124,16 @@ test("the next test starts while the previous video renders", async ({}, testInf
   const wavs = runs.map((run) => Object.entries(run.inputs).find(([file]) => file.endsWith(".wav"))!);
   expect(wavs[0][0]).not.toBe(wavs[1][0]);
   expect(wavs[0][1]).not.toBe(wavs[1][1]);
-  rmSync(outDir, { recursive: true, force: true });
+  rmSync(childOutDir, { recursive: true, force: true });
+});
+
+test("a forced worker exit waits for queued renders", async ({}, testInfo) => {
+  test.setTimeout(60_000);
+  const { logPath } = runChildTests(testInfo, 2000, { FORCED_EXIT_MS: "500" });
+  expect(readRuns(logPath)).toHaveLength(2);
+  expect(existsSync(join(childOutDir, "same-name.mp4"))).toBe(true);
+  expect(readdirSync(join(childOutDir, "tmp"))).toEqual([]);
+  rmSync(childOutDir, { recursive: true, force: true });
 });
 
 test("preset and CRF are configurable", () => {

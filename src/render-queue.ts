@@ -69,11 +69,41 @@ export function flushOnBrowserClose(browser: Browser): void {
   b.__qaHudFlushPatched = true;
   const originalClose = browser.close.bind(browser);
   b.close = async function (...args: any[]) {
+    const releaseExit = holdWorkerExit();
     try {
       await originalClose(...args);
     } finally {
       await flushRenders();
+      releaseExit();
     }
+  };
+}
+
+const forcedExitDelayMs = 30_000;
+
+/**
+ * Playwright before 1.45 calls process.exit() 30 s after it starts to stop a
+ * worker, even while browser.close() is still waiting for renders. Postpone
+ * that until the returned function is called. The worker still exits at once
+ * when its test runner is gone, and outside of a worker nothing changes.
+ */
+function holdWorkerExit(): () => void {
+  const state = g.__qaHudGlobal;
+  if (!state || state.exitHeld || !process.connected) return () => {};
+  state.exitHeld = true;
+  const exit = process.exit;
+  let requested: { code?: number | string | null } | undefined;
+  const heldExit = ((code?: number | string | null) => {
+    if (!process.connected) exit.call(process, code);
+    requested ??= { code };
+  }) as typeof process.exit;
+  process.exit = heldExit;
+  return () => {
+    state.exitHeld = false;
+    if (process.exit === heldExit) process.exit = exit;
+    // Normally the worker now finishes its teardown and exits by itself.
+    // Keep the original safeguard in case it hangs.
+    if (requested) setTimeout(() => process.exit(requested!.code), forcedExitDelayMs);
   };
 }
 
