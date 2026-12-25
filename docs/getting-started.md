@@ -95,7 +95,8 @@ test.afterAll(async () => {
 
 If a test closes a context itself, or with Methods 3 and 4, `context.close()` waits for
 the MP4. When a context recorded several pages, the first is saved as `<name>.mp4` and
-the others as `<name>-2.mp4`, `<name>-3.mp4`, and so on.
+the others as `<name>-2.mp4`, `<name>-3.mp4`, and so on. A later page without any
+sound while it was open gets no MP4.
 
 ## How It Works
 

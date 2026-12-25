@@ -88,6 +88,34 @@ test("every page of a context gets its own video", async ({ browser }, testInfo)
   expect(readdirSync(join(outDir, "tmp"))).toEqual([]);
 });
 
+test("a later page keeps sound that only the page itself makes", async ({ browser }, testInfo) => {
+  const { context, logPath } = await recordedContext(browser, testInfo, 100);
+  const first = await context.newPage();
+  await first.setContent("<h1>first</h1>");
+  await first.waitForTimeout(1500);
+  const second = await context.newPage();
+  await second.goto("data:text/html,<h1>second</h1>");
+  await second.waitForTimeout(1000);
+  await second.evaluate(async () => {
+    const audio = new AudioContext();
+    await audio.resume();
+    const tone = audio.createOscillator();
+    tone.connect(audio.destination);
+    tone.start();
+    tone.stop(audio.currentTime + 1);
+  });
+  await second.waitForTimeout(1500);
+  await context.close();
+
+  const runs = readRuns(logPath);
+  expect(runs).toHaveLength(2);
+  // The audio starts with the tone, a second into this page: trim the video up to it, not the audio
+  const args = runs[1].args;
+  const seeks = args.flatMap((arg, i) => (arg === "-ss" ? [Number(args[i + 1])] : []));
+  expect(seeks).toHaveLength(1);
+  expect(seeks[0]).toBeGreaterThan(0.8);
+});
+
 const childOutDir = ".demowright/render-queue-test";
 
 /** Run the two recorded tests of the child config. Throws if that run fails. */

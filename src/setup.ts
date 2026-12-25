@@ -214,9 +214,11 @@ export async function applyHud(
       if (!hasTts && !hasBrowserAudio && !hasPulseAudio) return;
 
       let audioOffsetMs = 0;
+      let audioStartMs = contextStartMs; // wall-clock time of the first sample in audioPath
       if (hasTts || hasPulseAudio) {
         const firstSegMs = hasTts ? segments[0].timestampMs : contextStartMs;
         audioOffsetMs = firstSegMs - contextStartMs;
+        audioStartMs = firstSegMs;
         buildAndSaveAudioTrack(
           segments,
           audioPath,
@@ -227,6 +229,7 @@ export async function applyHud(
         );
       } else {
         audioWriter!.save(audioPath);
+        audioStartMs = audioWriter!.captureStartMs;
       }
       // Clean up pulse WAV
       if (hasPulseAudio) {
@@ -243,7 +246,7 @@ export async function applyHud(
       }
       const claimedAudio = claimFile(audioPath);
       startRender(async (videos) => {
-        const muxed = await muxPageVideos(videos, claimedAudio, contextStartMs + audioOffsetMs, audioOffsetMs, mp4Path, encoding, deferRender);
+        const muxed = await muxPageVideos(videos, claimedAudio, audioStartMs, audioOffsetMs, mp4Path, encoding, deferRender);
         if (muxed) {
           try { unlinkSync(claimedAudio); } catch {}
         } else {
@@ -617,7 +620,10 @@ async function muxPageVideos(
       const overlaps = trimMs < 0
         ? -trimMs < (await probeDuration(audioPath)) * 1000
         : trimMs < (await probeDuration(video.path)) * 1000;
-      if (!overlaps) continue; // no audio while this page was open
+      if (!overlaps) {
+        console.log(`[demowright] No audio while page ${i + 1} was open, not rendered: ${outPath}`);
+        continue;
+      }
     }
     try {
       await runMediaTool("ffmpeg", [
