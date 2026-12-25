@@ -21,27 +21,38 @@ if (process.env.QA_HUD === "0") {
   const g = globalThis;
   if (!g.__qaHudGlobal) g.__qaHudGlobal = { audioSegments: new Map() };
 
-  Module._load = function qaHudLoad(request, parent, isMain) {
-    const result = originalLoad.call(this, request, parent, isMain);
+  function patchPlaywrightCore(core) {
+    if (contextProtoPatched || !core) return;
+    contextProtoPatched = true;
 
-    if (!contextProtoPatched && request === "playwright-core") {
-      contextProtoPatched = true;
+    // Patch each browser type's launch method
+    for (const browserType of [core.chromium, core.firefox, core.webkit]) {
+      if (!browserType?.launch) continue;
 
-      // Patch each browser type's launch method
-      for (const browserType of [result.chromium, result.firefox, result.webkit]) {
-        if (!browserType?.launch) continue;
-
-        const origLaunch = browserType.launch.bind(browserType);
-        browserType.launch = async function (...args) {
-          const browser = await origLaunch(...args);
-          patchBrowser(browser);
-          return browser;
-        };
-      }
+      const origLaunch = browserType.launch.bind(browserType);
+      browserType.launch = async function (...args) {
+        const browser = await origLaunch(...args);
+        patchBrowser(browser);
+        return browser;
+      };
     }
+  }
 
-    return result;
-  };
+  if (process.versions.bun) {
+    // Bun's require() doesn't go through Module._load, so patch the
+    // playwright-core singleton directly (loaded from the project root).
+    try {
+      patchPlaywrightCore(require(require.resolve("playwright-core", { paths: [process.cwd()] })));
+    } catch (e) {
+      console.warn("[demowright] Could not load playwright-core under bun:", e.message);
+    }
+  } else {
+    Module._load = function qaHudLoad(request, parent, isMain) {
+      const result = originalLoad.call(this, request, parent, isMain);
+      if (request === "playwright-core") patchPlaywrightCore(result);
+      return result;
+    };
+  }
 
   function patchBrowser(browser) {
     if (browser.__qaHudPatched) return;
@@ -68,13 +79,21 @@ if (process.env.QA_HUD === "0") {
     } catch {}
     try {
       if (!applyHudCache) {
-        const mod = await import("./src/setup.ts");
+        // Published packages contain dist/, while source checkouts can run
+        // without a build. Do not require unpublished TypeScript at runtime.
+        const { existsSync } = require("node:fs");
+        const { join } = require("node:path");
+        const { pathToFileURL } = require("node:url");
+        const builtSetup = join(__dirname, "dist", "setup.mjs");
+        const setupPath = existsSync(builtSetup) ? builtSetup : join(__dirname, "src", "setup.ts");
+        const mod = await import(pathToFileURL(setupPath).href);
         applyHudCache = mod.applyHud;
       }
       const ttsUrl = process.env.QA_HUD_TTS || false;
-      let tts = ttsUrl;
+      // URL template from env, else a function provider set by withDemowright()
+      let tts = ttsUrl || (typeof g.__qaHudGlobal.tts === "function" ? g.__qaHudGlobal.tts : false);
       // Built-in Gemini TTS provider
-      if (process.env.GEMINI_API_KEY && !ttsUrl) {
+      if (process.env.GEMINI_API_KEY && !tts) {
         const apiKey = process.env.GEMINI_API_KEY;
         tts = async function geminiTts(text) {
           const res = await fetch(

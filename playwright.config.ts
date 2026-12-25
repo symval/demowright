@@ -7,7 +7,7 @@ export default defineConfig({
     video: "on",
     viewport: { width: 1280, height: 720 },
     launchOptions: {
-      args: ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
+      args: ["--mute-audio", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"],
     },
   },
   projects: [

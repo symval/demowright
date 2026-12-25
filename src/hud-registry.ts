@@ -74,6 +74,15 @@ export function getTtsProvider(page: Page): TtsProvider {
 }
 
 /**
+ * Set the process-global TTS provider. Used by withDemowright() for function
+ * providers, which can't be forwarded to workers through env vars — Playwright
+ * re-evaluates the config in every worker, so this runs there too.
+ */
+export function setGlobalTtsProvider(tts: TtsProvider): void {
+  g.__qaHudGlobal.tts = tts;
+}
+
+/**
  * Get the global TTS provider (set by register.cjs or applyHud).
  * Useful for pre-generating audio before a page/context exists.
  */
@@ -155,4 +164,18 @@ export function getRenderJob(page: Page): VideoRenderJob | undefined {
   const pageId = (page as any)._guid;
   if (pageId) return g.__qaHudGlobal.renderJobs?.get(pageId);
   return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Missing-TTS warning — once per process, shared across module instances
+// ---------------------------------------------------------------------------
+
+export function warnNoTtsProvider(where: string): void {
+  if (g.__qaHudGlobal.warnedNoTts) return;
+  g.__qaHudGlobal.warnedNoTts = true;
+  console.warn(
+    `[demowright] ⚠ ${where}: no TTS provider configured — the recorded video will have no narration audio.\n` +
+      `  Browser speechSynthesis is never captured in recordings and is silent in headless Chromium.\n` +
+      `  Set GEMINI_API_KEY (env or .env.local), install espeak-ng, or pass \`tts\` to withDemowright()/applyHud().`,
+  );
 }
