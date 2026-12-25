@@ -10,11 +10,12 @@
  * into every BrowserContext automatically. No test file changes needed.
  */
 import { createRequire } from "node:module";
-import { readdirSync, mkdirSync } from "node:fs";
+import { readdirSync, mkdirSync, readFileSync } from "node:fs";
 import { execSync } from "node:child_process";
 import { join } from "node:path";
 import type { PlaywrightTestConfig } from "@playwright/test";
 import { type QaHudOptions, defaultOptions } from "./setup.js";
+import { setGlobalTtsProvider } from "./hud-registry.js";
 
 export type { QaHudOptions };
 
@@ -23,6 +24,7 @@ export function withDemowright(
   options?: Partial<QaHudOptions>,
 ): PlaywrightTestConfig {
   const opts = { ...defaultOptions, ...options };
+  loadGeminiKeyFromDotenv();
 
   // Resolve the CJS register script path
   const require = createRequire(import.meta.url);
@@ -38,6 +40,9 @@ export function withDemowright(
   if (opts.keyFadeMs !== defaultOptions.keyFadeMs)
     process.env.QA_HUD_KEY_FADE = String(opts.keyFadeMs);
   if (typeof opts.tts === "string") process.env.QA_HUD_TTS = opts.tts;
+  // Functions can't go through env vars; store them process-globally instead.
+  // register.cjs picks this up in each worker (the config is re-evaluated there).
+  else if (typeof opts.tts === "function") setGlobalTtsProvider(opts.tts);
   if (opts.audio) process.env.QA_HUD_AUDIO = typeof opts.audio === "string" ? opts.audio : "1";
   if (opts.autoAnnotate) process.env.QA_HUD_AUTO_ANNOTATE = "1";
   if (opts.outputDir !== defaultOptions.outputDir)
@@ -49,6 +54,9 @@ export function withDemowright(
   if (!existing.includes(flag)) {
     process.env.NODE_OPTIONS = existing ? `${existing} ${flag}` : flag;
   }
+  // Bun ignores NODE_OPTIONS --require. The config is evaluated in every
+  // worker, so load the preload here instead.
+  if (process.versions.bun) require(registerPath);
 
   // When audio capture is enabled, force headed mode so the browser
   // outputs audio to PulseAudio (headless mode produces no audio).
@@ -74,6 +82,26 @@ export function withDemowright(
   }
 
   return config;
+}
+
+/**
+ * register.cjs enables Gemini TTS when GEMINI_API_KEY is set. Bun loads
+ * .env.local automatically but Node doesn't, so read just that key from
+ * .env.local / .env in the project root when it isn't already in the env.
+ */
+function loadGeminiKeyFromDotenv(): void {
+  if (process.env.GEMINI_API_KEY) return;
+  for (const file of [".env.local", ".env"]) {
+    try {
+      const text = readFileSync(join(process.cwd(), file), "utf-8");
+      const m = text.match(/^\s*(?:export\s+)?GEMINI_API_KEY\s*=\s*(.*)$/m);
+      const value = m?.[1].replace(/\s+#.*$/, "").trim().replace(/^(['"])(.*)\1$/, "$2");
+      if (value) {
+        process.env.GEMINI_API_KEY = value;
+        return;
+      }
+    } catch {}
+  }
 }
 
 /**
