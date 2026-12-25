@@ -8,6 +8,7 @@
  */
 import type { Page } from "@playwright/test";
 import { isHudActive, getTtsProvider, storeAudioSegment, warnNoTtsProvider } from "./hud-registry.js";
+import { fetchTtsAudio, hasTtsAudio } from "./tts-cache.js";
 
 // ---------------------------------------------------------------------------
 // evaluateWithTimeout — page.evaluate that won't hang on blocked event loops
@@ -214,31 +215,6 @@ export async function typeKeys(
 // TTS internals
 // ---------------------------------------------------------------------------
 
-type TtsProviderType = string | ((text: string) => Promise<Buffer | ArrayBuffer>);
-
-// Process-global TTS cache — shared across all pages/tests in the same worker.
-// Keyed by text content so identical narrations are fetched only once.
-const ttsCache = new Map<string, Buffer>();
-
-/** Fetch audio from a TTS provider. Returns a WAV Buffer (cached). */
-async function fetchTtsAudio(text: string, provider: TtsProviderType): Promise<Buffer> {
-  const cached = ttsCache.get(text);
-  if (cached) return cached;
-
-  let buf: Buffer;
-  if (typeof provider === "string") {
-    const url = provider.replace(/%s/g, encodeURIComponent(text));
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`TTS fetch ${res.status}`);
-    buf = Buffer.from(await res.arrayBuffer());
-  } else {
-    const result = await provider(text);
-    buf = Buffer.isBuffer(result) ? result : Buffer.from(result);
-  }
-  ttsCache.set(text, buf);
-  return buf;
-}
-
 /**
  * Pre-fetch TTS audio for all narration texts in parallel.
  * Call this at the start of a test to eliminate per-annotate wait times.
@@ -259,15 +235,14 @@ export async function prefetchTts(page: Page, texts: string[]): Promise<void> {
   const provider = getTtsProvider(page);
   if (!provider) return;
 
-  const uncached = texts.filter((t) => !ttsCache.has(t));
-  if (uncached.length === 0) return;
-
-  console.log(`[demowright] Prefetching ${uncached.length} TTS segments...`);
+  const unique = [...new Set(texts)];
+  const uncached = unique.filter((t) => !hasTtsAudio(t, provider));
+  if (uncached.length > 0) console.log(`[demowright] Prefetching ${uncached.length} TTS segments...`);
   const results = await Promise.allSettled(
-    uncached.map((text) => fetchTtsAudio(text, provider)),
+    unique.map((text) => fetchTtsAudio(text, provider)),
   );
   const failed = results.filter((r) => r.status === "rejected").length;
-  if (failed > 0) console.warn(`[demowright] ${failed}/${uncached.length} TTS prefetch failed`);
+  if (failed > 0) console.warn(`[demowright] ${failed}/${unique.length} TTS prefetch failed`);
 }
 
 /** Parse WAV and return { float32, sampleRate, channels, durationMs }. */

@@ -23,27 +23,17 @@
  * // result.mp4Path, result.srtPath, result.timeline
  * ```
  */
-import { existsSync, writeFileSync, mkdirSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { isHudActive, getTtsProvider, getGlobalTtsProvider, getGlobalOutputDir, storeAudioSegment, storeRenderJob, warnNoTtsProvider } from "./hud-registry.js";
+import { ensureOutputDir } from "./output-dir.js";
+import { getGlobalEncoding, type VideoEncoding } from "./render-queue.js";
+import { fetchTtsAudio, type TtsProviderType } from "./tts-cache.js";
 
 // ---------------------------------------------------------------------------
 // TTS internals (shared with narration-plan.ts)
 // ---------------------------------------------------------------------------
-
-type TtsProviderType = string | ((text: string) => Promise<Buffer | ArrayBuffer>);
-
-async function fetchTtsAudio(text: string, provider: TtsProviderType): Promise<Buffer> {
-  if (typeof provider === "string") {
-    const url = provider.replace(/%s/g, encodeURIComponent(text));
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`TTS fetch ${res.status}`);
-    return Buffer.from(await res.arrayBuffer());
-  }
-  const result = await provider(text);
-  return Buffer.isBuffer(result) ? result : Buffer.from(result);
-}
 
 function parseWavDuration(wavBuf: Buffer): number {
   const dataOffset = wavBuf.indexOf("data") + 8;
@@ -336,6 +326,7 @@ export function buildFfmpegCommand(
   chaptersPath: string,
   mp4Path: string,
   timeline: { kind: string; type?: string; startMs: number; durationMs: number }[],
+  encoding: VideoEncoding = getGlobalEncoding(),
 ): string {
   // Build video filter chain
   const filters: string[] = [];
@@ -364,7 +355,7 @@ export function buildFfmpegCommand(
     `-i "${chaptersPath}"`,
     "-map_metadata 2",
     `-vf "${vf}"`,
-    "-c:v libx264 -preset fast",
+    `-c:v libx264 -preset ${encoding.preset} -crf ${encoding.crf}`,
     "-c:a aac",
     "-shortest",
     `"${mp4Path}"`,
@@ -450,9 +441,6 @@ class VideoScriptImpl {
   private steps: ScriptStep[] = [];
   private counter = 0;
   private prepared = new Map<string, PreparedSegment>();
-
-  // Process-global TTS cache — shared with NarrationPlanImpl
-  private static ttsCache = new Map<string, PreparedSegment>();
 
   /**
    * Add a title card — full-screen overlay with text + optional subtitle.
@@ -551,23 +539,16 @@ class VideoScriptImpl {
 
     const results = await Promise.allSettled(
       ttsSteps.map(async (step) => {
-        const cached = VideoScriptImpl.ttsCache.get(step.text);
-        if (cached) return { id: step.id, ...cached };
         const wavBuf = await fetchTtsAudio(step.text, provider as TtsProviderType);
         const durationMs = parseWavDuration(wavBuf);
         return { id: step.id, wavBuf, durationMs };
       }),
     );
 
-    let idx = 0;
     for (const r of results) {
       if (r.status === "fulfilled") {
-        const seg = { wavBuf: r.value.wavBuf, durationMs: r.value.durationMs };
-        this.prepared.set(r.value.id, seg);
-        const step = ttsSteps[idx];
-        if (step) VideoScriptImpl.ttsCache.set(step.text, seg);
+        this.prepared.set(r.value.id, { wavBuf: r.value.wavBuf, durationMs: r.value.durationMs });
       }
-      idx++;
     }
   }
 
@@ -595,13 +576,8 @@ class VideoScriptImpl {
     const chaptersContent = generateChapters(timeline);
 
     const outputDir = opts?.outputDir ?? join(process.cwd(), getGlobalOutputDir());
-    const tmpDir = join(outputDir, "tmp");
+    const tmpDir = ensureOutputDir(outputDir, "tmp");
     const baseName = opts?.baseName ?? `demowright-video-${Date.now()}`;
-
-    mkdirSync(outputDir, { recursive: true });
-    mkdirSync(tmpDir, { recursive: true });
-    const gitignorePath = join(outputDir, ".gitignore");
-    if (!existsSync(gitignorePath)) writeFileSync(gitignorePath, "*\n");
 
     const wavPath = join(tmpDir, `${baseName}.wav`);
     const srtPath = join(tmpDir, `${baseName}.srt`);

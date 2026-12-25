@@ -8,17 +8,42 @@ import type { BrowserContext, Page } from "@playwright/test";
 import { generateListenerScript, getDomInjector, type HudOptions } from "./hud-overlay.js";
 import { generateAudioCaptureScript } from "./audio-capture.js";
 import { AudioWriter } from "./audio-writer.js";
-import { registerHudPage, getAudioSegments, getRenderJob, setGlobalOutputDir, getCurrentSpec, type AudioSegment } from "./hud-registry.js";
+import { registerHudPage, getAudioSegments, getRenderJob, setGlobalOutputDir, getCurrentSpec, type AudioSegment, type VideoRenderJob } from "./hud-registry.js";
+import { ensureOutputDir } from "./output-dir.js";
+import { PcmRing } from "./pcm-ring.js";
+import {
+  claimFile,
+  defaultEncoding,
+  enqueueRender,
+  flushOnBrowserClose,
+  pinVideo,
+  probeDuration,
+  releaseFile,
+  runMediaTool,
+  setGlobalEncoding,
+  type VideoEncoding,
+} from "./render-queue.js";
+
+/** Function TTS provider: receives text, returns audio. */
+export interface TtsFunction {
+  (text: string): Promise<Buffer | ArrayBuffer>;
+  /**
+   * Names everything besides the text that affects the audio (service, model,
+   * voice, speed...). Setting it lets demowright keep the audio on disk
+   * between runs; change it whenever one of those changes.
+   */
+  cacheKey?: string;
+}
 
 /**
  * TTS provider for narrate().
  * - string: URL template — %s is replaced with encodeURIComponent(text).
  *   Must return audio (mp3/wav/ogg).
  *   Example: "https://api.example.com/tts?text=%s"
- * - function: receives text, returns audio Buffer/ArrayBuffer.
+ * - function: receives text, returns audio Buffer/ArrayBuffer. See TtsFunction.
  * - false: disabled (falls back to speechSynthesis, which may not work headless).
  */
-export type TtsProvider = false | string | ((text: string) => Promise<Buffer | ArrayBuffer>);
+export type TtsProvider = false | string | TtsFunction;
 
 export type QaHudOptions = HudOptions & {
   actionDelay: number;
@@ -30,6 +55,10 @@ export type QaHudOptions = HudOptions & {
   autoAnnotate: boolean;
   /** Output directory for rendered videos. Default: `.demowright` */
   outputDir: string;
+  /** x264 preset for rendered MP4s. Default: `veryfast` */
+  videoPreset: string;
+  /** x264 CRF for rendered MP4s (lower is better quality, larger files). Default: `25` */
+  videoCrf: number;
 };
 
 export const defaultOptions: QaHudOptions = {
@@ -42,6 +71,8 @@ export const defaultOptions: QaHudOptions = {
   tts: false,
   autoAnnotate: false,
   outputDir: ".demowright",
+  videoPreset: defaultEncoding.preset,
+  videoCrf: defaultEncoding.crf,
 };
 
 /**
@@ -51,9 +82,15 @@ export const defaultOptions: QaHudOptions = {
 export async function applyHud(
   context: BrowserContext,
   options?: Partial<QaHudOptions>,
+  internal?: { deferRender?: boolean },
 ): Promise<AudioWriter | undefined> {
   const opts = { ...defaultOptions, ...options };
   setGlobalOutputDir(opts.outputDir);
+  const encoding: VideoEncoding = {
+    preset: opts.videoPreset || defaultEncoding.preset,
+    crf: opts.videoCrf ?? defaultEncoding.crf,
+  };
+  setGlobalEncoding(encoding);
   const contextStartMs = Date.now();
 
   // 1. Event listeners via addInitScript (no DOM mutation — survives navigations)
@@ -78,10 +115,11 @@ export async function applyHud(
   };
   const domInjector = getDomInjector();
 
-  const videoPaths: string[] = [];
+  const pageVideos: PageVideo[] = [];
   const pageNames: string[] = [];
 
   async function setupPage(page: Page) {
+    const startMs = Date.now();
     registerHudPage(page, { tts: opts.tts });
     wrapNavigation(page, domInjector, hudOpts, pageNames);
     if (opts.actionDelay > 0) {
@@ -92,7 +130,7 @@ export async function applyHud(
       await setupAudioCapture(page, audioWriter);
       try {
         const vp = await page.video()?.path();
-        if (vp) videoPaths.push(vp);
+        if (vp) pageVideos.push({ path: vp, startMs });
       } catch { /* no video recording */ }
     }
   }
@@ -105,11 +143,7 @@ export async function applyHud(
   // Save audio + mux with video
   if (audioWriter && opts.audio) {
     const outDir = join(process.cwd(), opts.outputDir);
-    const tmpDir = join(outDir, "tmp");
-    mkdirSync(tmpDir, { recursive: true });
-    // Ensure .gitignore exists so generated files aren't committed
-    const gitignorePath = join(outDir, ".gitignore");
-    if (!existsSync(gitignorePath)) writeFileSync(gitignorePath, "*\n");
+    const tmpDir = ensureOutputDir(outDir, "tmp");
     const audioPath = typeof opts.audio === "string"
       ? opts.audio
       : join(tmpDir, `demowright-audio-${Date.now()}.wav`);
@@ -117,6 +151,34 @@ export async function applyHud(
     // Track all pages for segment collection
     const allPages: Page[] = [...context.pages()];
     context.on("page", (pg) => allPages.push(pg));
+
+    // Renders run in the background, so take what they need out of reach of
+    // the test runner and of later tests before this handler returns.
+    const browser = context.browser();
+    const deferRender = !!(internal?.deferRender && browser);
+    let rendering: Promise<void> | undefined;
+    const startRender = (render: (videos: PageVideo[]) => Promise<void>) => {
+      const pinned = pageVideos
+        .filter((v) => existsSync(v.path))
+        .map((v) => ({ ...v, ...pinVideo(v.path, tmpDir), recordedPath: v.path }));
+      rendering = enqueueRender(async () => {
+        try {
+          await render(pinned);
+        } finally {
+          for (const v of pinned) v.release();
+        }
+      });
+    };
+    if (browser) flushOnBrowserClose(browser);
+    const originalClose = context.close.bind(context);
+    context.close = async (closeOptions) => {
+      await originalClose(closeOptions);
+      // Let the next test start while this one renders, but only when the
+      // context is closed by Playwright's own fixture. A test that closes the
+      // context itself may read the MP4 right away.
+      if (deferRender && /^Test (ended|timeout)/.test(closeOptions?.reason ?? "")) return;
+      await rendering;
+    };
 
     context.on("close", () => {
       // Stop PulseAudio recording
@@ -126,7 +188,15 @@ export async function applyHud(
       for (const pg of allPages) {
         const job = getRenderJob(pg);
         if (job) {
-          finalizeRenderJob(job, videoPaths);
+          if (pageVideos.some((v) => existsSync(v.path))) {
+            const claimed = {
+              ...job,
+              wavPath: claimFile(job.wavPath),
+              srtPath: claimFile(job.srtPath),
+              chaptersPath: claimFile(job.chaptersPath),
+            };
+            startRender((videos) => finalizeRenderJob(job, claimed, videos, encoding, deferRender));
+          }
           return; // render job handles everything — skip legacy audio path
         }
       }
@@ -167,26 +237,19 @@ export async function applyHud(
       // Name MP4 from: spec filename (via registry) > page title > timestamp
       const baseName = getCurrentSpec() ?? pageNames[0] ?? `demowright-${Date.now()}`;
       const mp4Path = join(outDir, `${baseName}.mp4`);
-      const trimSec = (audioOffsetMs / 1000).toFixed(3);
-      let muxed = false;
-      for (const videoPath of videoPaths) {
-        try {
-          if (!existsSync(videoPath)) continue;
-          execSync(
-            `ffmpeg -y -ss ${trimSec} -i "${videoPath}" -i "${audioPath}" -c:v libx264 -preset fast -crf 28 -c:a aac -b:a 64k -shortest "${mp4Path}"`,
-            { stdio: "pipe" },
-          );
-          muxed = true;
-          try { unlinkSync(audioPath); } catch {}
-          console.log(`[demowright] ✓ Rendered: ${mp4Path}`);
-        } catch {
-          // ffmpeg not available or mux failed
+      if (!pageVideos.some((v) => existsSync(v.path))) {
+        logManualMux(audioPath, audioOffsetMs, mp4Path, encoding);
+        return;
+      }
+      const claimedAudio = claimFile(audioPath);
+      startRender(async (videos) => {
+        const muxed = await muxPageVideos(videos, claimedAudio, contextStartMs + audioOffsetMs, audioOffsetMs, mp4Path, encoding, deferRender);
+        if (muxed) {
+          try { unlinkSync(claimedAudio); } catch {}
+        } else {
+          logManualMux(releaseFile(claimedAudio, audioPath), audioOffsetMs, mp4Path, encoding);
         }
-      }
-      if (!muxed) {
-        console.log(`[demowright] Audio saved: ${audioPath}`);
-        console.log(`[demowright] Mux: ffmpeg -y -ss ${trimSec} -i <video.webm> -i "${audioPath}" -c:v libx264 -preset fast -crf 28 -c:a aac -b:a 64k -shortest "${mp4Path}"`);
-      }
+      });
     });
   }
 
@@ -306,7 +369,7 @@ function patchPageDelay(page: Page, delay: number) {
  */
 async function setupAudioCapture(page: Page, writer: AudioWriter) {
   try {
-    await page.exposeFunction("__qaHudAudioChunk", (samples: number[], sampleRate: number) => {
+    await page.exposeFunction("__qaHudAudioChunk", (samples: string, sampleRate: number) => {
       writer.addChunk(samples, sampleRate);
     });
   } catch {
@@ -519,36 +582,81 @@ function buildAndSaveAudioTrack(
   writeFileSync(outputPath, buffer);
 }
 
+/** A recorded page video and when its recording started. */
+type PageVideo = { path: string; startMs: number; recordedPath?: string };
+
+function encodingArgs(encoding: VideoEncoding): string[] {
+  return ["-c:v", "libx264", "-preset", encoding.preset, "-crf", String(encoding.crf)];
+}
+
+function logManualMux(audioPath: string, audioOffsetMs: number, mp4Path: string, encoding: VideoEncoding): void {
+  console.log(`[demowright] Audio saved: ${audioPath}`);
+  console.log(`[demowright] Mux: ffmpeg -y -ss ${(audioOffsetMs / 1000).toFixed(3)} -i <video.webm> -i "${audioPath}" ${encodingArgs(encoding).join(" ")} -c:a aac -b:a 64k -shortest "${mp4Path}"`);
+}
+
+/**
+ * Mux the audio track into each page's video. The first page is written to
+ * `mp4Path`, further pages (popups, tabs) to `<name>-2.mp4`, `<name>-3.mp4`...
+ * Returns whether any video was rendered.
+ */
+async function muxPageVideos(
+  videos: PageVideo[],
+  audioPath: string,
+  audioStartMs: number,
+  firstTrimMs: number,
+  mp4Path: string,
+  encoding: VideoEncoding,
+  background: boolean,
+): Promise<boolean> {
+  let muxed = false;
+  for (const [i, video] of videos.entries()) {
+    const outPath = i === 0 ? mp4Path : mp4Path.replace(/\.mp4$/, `-${i + 1}.mp4`);
+    // Later pages start recording later, possibly after the audio has started
+    const trimMs = i === 0 ? firstTrimMs : audioStartMs - video.startMs;
+    if (i > 0) {
+      const overlaps = trimMs < 0
+        ? -trimMs < (await probeDuration(audioPath)) * 1000
+        : trimMs < (await probeDuration(video.path)) * 1000;
+      if (!overlaps) continue; // no audio while this page was open
+    }
+    try {
+      await runMediaTool("ffmpeg", [
+        "-nostdin", "-y",
+        "-ss", (Math.max(0, trimMs) / 1000).toFixed(3), "-i", video.path,
+        ...(trimMs < 0 ? ["-ss", (-trimMs / 1000).toFixed(3)] : []), "-i", audioPath,
+        ...encodingArgs(encoding),
+        "-c:a", "aac", "-b:a", "64k", "-shortest", outPath,
+      ], background);
+      muxed = true;
+      console.log(`[demowright] ✓ Rendered: ${outPath}`);
+    } catch {
+      // ffmpeg not available or mux failed
+    }
+  }
+  return muxed;
+}
+
 /**
  * Finalize a video render job: run ffmpeg with the actual video path,
  * applying fade transitions, subtitle burn-in, and chapter metadata.
+ * `claimed` is the job with its input files moved to names only it uses.
  */
-function probeVideoDuration(filePath: string): number {
-  try {
-    const out = execSync(`ffprobe -v error -show_entries format=duration -of csv=p=0 "${filePath}"`, { stdio: ["ignore", "pipe", "ignore"] });
-    return parseFloat(out.toString()) || 0;
-  } catch {
-    return 0;
-  }
-}
-
-function finalizeRenderJob(
-  job: import("./hud-registry.js").VideoRenderJob,
-  videoPaths: string[],
-): void {
-  for (const videoPath of videoPaths) {
+async function finalizeRenderJob(
+  job: VideoRenderJob,
+  claimed: VideoRenderJob,
+  videos: PageVideo[],
+  encoding: VideoEncoding,
+  background: boolean,
+): Promise<void> {
+  for (const { path: videoPath } of videos) {
     try {
-      if (!existsSync(videoPath)) continue;
-
       // Compute trim offset: video starts at page creation, audio starts at render() start.
       // Trim = videoDur - audioDur to skip the silent lead-in before render() began.
-      let ssArgs = "";
-      if (existsSync(job.wavPath)) {
-        const videoDur = probeVideoDuration(videoPath);
-        const audioDur = probeVideoDuration(job.wavPath);
+      const trimArgs: string[] = [];
+      if (existsSync(claimed.wavPath)) {
+        const [videoDur, audioDur] = await Promise.all([probeDuration(videoPath), probeDuration(claimed.wavPath)]);
         if (videoDur > 0 && audioDur > 0 && videoDur > audioDur + 0.5) {
-          const trimSec = (videoDur - audioDur).toFixed(3);
-          ssArgs = `-ss ${trimSec}`;
+          trimArgs.push("-ss", (videoDur - audioDur).toFixed(3));
         }
       }
 
@@ -566,34 +674,26 @@ function finalizeRenderJob(
       }
 
       // Subtitle burn-in
-      if (existsSync(job.srtPath)) {
-        const escapedSrt = job.srtPath.replace(/\\/g, "/").replace(/:/g, "\\\\:").replace(/'/g, "'\\''");
+      if (existsSync(claimed.srtPath)) {
+        const escapedSrt = claimed.srtPath.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "'\\''");
         filters.push(`subtitles='${escapedSrt}'`);
       }
 
-      const vf = filters.length > 0 ? `-vf "${filters.join(",")}"` : "";
-
-      // Chapter metadata
-      const chapterArgs = existsSync(job.chaptersPath)
-        ? `-i "${job.chaptersPath}" -map_metadata 2`
-        : "";
-
-      const cmd = [
-        `ffmpeg -y`,
-        ssArgs,
-        `-i "${videoPath}"`,
-        `-i "${job.wavPath}"`,
-        chapterArgs,
-        vf,
-        `-c:v libx264 -preset fast -crf 28`,
-        `-c:a aac`,
-        `-shortest`,
-        `"${job.mp4Path}"`,
-      ].filter(Boolean).join(" ");
-
-      execSync(cmd, { stdio: "pipe" });
+      await runMediaTool("ffmpeg", [
+        "-nostdin", "-y",
+        ...trimArgs,
+        "-i", videoPath,
+        "-i", claimed.wavPath,
+        // Chapter metadata
+        ...(existsSync(claimed.chaptersPath) ? ["-i", claimed.chaptersPath, "-map_metadata", "2"] : []),
+        ...(filters.length > 0 ? ["-vf", filters.join(",")] : []),
+        ...encodingArgs(encoding),
+        "-c:a", "aac",
+        "-shortest",
+        job.mp4Path,
+      ], background);
       // Clean up intermediates
-      for (const f of [job.wavPath, job.srtPath, job.chaptersPath]) {
+      for (const f of [claimed.wavPath, claimed.srtPath, claimed.chaptersPath]) {
         try { unlinkSync(f); } catch {}
       }
       console.log(`[demowright] ✓ Rendered: ${job.mp4Path}`);
@@ -604,25 +704,13 @@ function finalizeRenderJob(
   }
 
   // ffmpeg not available — print the command for manual use.
-  // Use a dynamic import (ESM-safe) rather than CJS `require`, which throws
-  // ReferenceError in ESM contexts after a transient ffmpeg failure.
-  if (videoPaths.length > 0) {
-    import("./video-script.js")
-      .then((mod) => {
-        if (typeof mod.buildFfmpegCommand === "function") {
-          const cmd = mod.buildFfmpegCommand(
-            videoPaths[0] ?? "<video.webm>",
-            job.wavPath,
-            job.srtPath,
-            job.chaptersPath,
-            job.mp4Path,
-            job.timeline,
-          );
-          console.log(`[demowright] Run manually:\n${cmd}`);
-        }
-      })
-      .catch(() => {});
-  }
+  // Imported here because video-script.js is only needed after a failure.
+  const wavPath = releaseFile(claimed.wavPath, job.wavPath);
+  const srtPath = releaseFile(claimed.srtPath, job.srtPath);
+  const chaptersPath = releaseFile(claimed.chaptersPath, job.chaptersPath);
+  const { buildFfmpegCommand } = await import("./video-script.js");
+  const cmd = buildFfmpegCommand(videos[0]?.recordedPath ?? "<video.webm>", wavPath, srtPath, chaptersPath, job.mp4Path, job.timeline, encoding);
+  console.log(`[demowright] Run manually:\n${cmd}`);
 }
 
 /**
@@ -659,22 +747,11 @@ function startPulseCapture(outputDir: string): PulseCaptureHandle | undefined {
   // duration to avoid unbounded memory growth.
   const MAX_SECONDS = 300; // 5 minutes max
   const MAX_BYTES = 44100 * 2 * 2 * MAX_SECONDS; // s16le stereo
-  let ringBuffer = Buffer.alloc(0);
-  let totalBytesReceived = 0;
+  const ring = new PcmRing(MAX_BYTES, 4); // 4 bytes per frame: s16le stereo
   let readerProc: ChildProcess | undefined;
   try {
     readerProc = spawn("cat", [pipePath], { stdio: ["ignore", "pipe", "ignore"] });
-    readerProc.stdout!.on("data", (chunk: Buffer) => {
-      totalBytesReceived += chunk.length;
-      ringBuffer = Buffer.concat([ringBuffer, chunk]);
-      // Trim to max size, keeping the latest data
-      if (ringBuffer.length > MAX_BYTES) {
-        // Align to frame boundary (4 bytes per frame: s16le stereo)
-        const excess = ringBuffer.length - MAX_BYTES;
-        const alignedExcess = excess - (excess % 4);
-        ringBuffer = ringBuffer.subarray(alignedExcess);
-      }
-    });
+    readerProc.stdout!.on("data", (chunk: Buffer) => ring.push(chunk));
     console.log(`[demowright] Pulse pipe-sink capture started: pipe=${pipePath}, PID=${readerProc.pid}`);
   } catch (e: any) {
     console.log(`[demowright] Pulse pipe reader failed: ${e.message}`);
@@ -696,9 +773,9 @@ function startPulseCapture(outputDir: string): PulseCaptureHandle | undefined {
         }
       } catch {}
 
-      const raw = ringBuffer;
+      const raw = ring.toBuffer();
       const durSec = raw.length / 44100 / 4;
-      console.log(`[demowright] Pulse audio: ${(totalBytesReceived / 1024 / 1024).toFixed(1)}MB received, ${raw.length} bytes kept, ${durSec.toFixed(1)}s`);
+      console.log(`[demowright] Pulse audio: ${(ring.totalBytes / 1024 / 1024).toFixed(1)}MB received, ${raw.length} bytes kept, ${durSec.toFixed(1)}s`);
       try { unlinkSync(pipePath); } catch {}
       if (raw.length === 0) return undefined;
 

@@ -3,6 +3,7 @@ import { runInNewContext } from "node:vm";
 import { test, expect } from "@playwright/test";
 import { generateAudioCaptureScript } from "../src/audio-capture.js";
 import { readFileSync } from "node:fs";
+import { AudioWriter } from "../src/audio-writer.js";
 import { applyHud } from "../src/setup.js";
 import { createVideoScript } from "../src/video-script.js";
 
@@ -17,7 +18,12 @@ test("audio tap forwards signal, skips silence, and preserves both channels", ()
     constructor(public context: unknown) { super(); }
   }
   class HTMLMediaElement { play() { return Promise.resolve(); } }
-  const window = { __qaHudAudioChunk: (samples: number[], rate: number) => sent.push({ samples, rate }) };
+  // Chunks arrive as base64 of the raw float32 samples
+  const decode = (chunk: unknown): number[] => {
+    expect(typeof chunk).toBe("string");
+    return Array.from(new Float32Array(Uint8Array.from(Buffer.from(chunk as string, "base64")).buffer));
+  };
+  const window = { btoa, __qaHudAudioChunk: (chunk: unknown, rate: number) => sent.push({ samples: decode(chunk), rate }) };
   runInNewContext(generateAudioCaptureScript(), { window, AudioNode, AudioDestinationNode, HTMLMediaElement });
   for (let index = 0; index < 5; index++) {
     const context = {
@@ -52,6 +58,20 @@ test("audio tap forwards signal, skips silence, and preserves both channels", ()
   process(processors[0], 0, 0.5);
   expect(sent).toHaveLength(6);
   expect(sent[5].samples.slice(0, 2)).toEqual([0, 0.5]);
+});
+
+test("AudioWriter decodes base64 to exactly the samples a number array gives", () => {
+  // Includes values beyond full scale, which must survive until the final mix
+  const samples = Float32Array.from({ length: 8191 }, (_, i) => Math.sin(i / 7) * 1.7);
+  const convert = (chunk: number[] | Float32Array | string) => {
+    const writer = new AudioWriter();
+    writer.addChunk(chunk, 44100);
+    expect(writer.totalSamples).toBe(samples.length);
+    return Buffer.from(writer.toFloat32().buffer);
+  };
+  const expected = convert(Array.from(samples));
+  expect(convert(samples).equals(expected)).toBe(true);
+  expect(convert(Buffer.from(samples.buffer).toString("base64")).equals(expected)).toBe(true);
 });
 
 test("mono narration remains a bounded 24 kHz mono WAV", async ({ browser }) => {

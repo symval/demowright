@@ -130,6 +130,9 @@ QA_HUD_CURSOR=0 QA_HUD_DELAY=200 NODE_OPTIONS="--require demowright/register" np
 | `QA_HUD_CURSOR_STYLE=dot` | Cursor style              | `default` |
 | `QA_HUD_KEY_FADE=2000`    | Key label fade time in ms | `1500`    |
 | `QA_HUD_TTS=url`          | TTS URL template (`%s`)   | disabled  |
+| `QA_HUD_TTS_CACHE=0`      | Don't keep TTS audio on disk | enabled |
+| `QA_HUD_VIDEO_PRESET=fast` | x264 preset for MP4s     | `veryfast` |
+| `QA_HUD_VIDEO_CRF=28`     | x264 CRF for MP4s         | `25`      |
 
 ## Helpers — Recording-Only Convenience Functions
 

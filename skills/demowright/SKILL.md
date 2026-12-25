@@ -148,6 +148,7 @@ Videos render to `.demowright/` (configurable via `outputDir` option):
 ```
 .demowright/
 ├── product-tour.mp4    # final rendered video (H.264 + AAC)
+├── tts-cache/          # narration audio, reused by the next run
 └── tmp/                # intermediates (auto-cleaned after ffmpeg)
 ```
 
@@ -177,6 +178,8 @@ withDemowright(config, {
 | `QA_HUD_DELAY=200` | Action delay in ms |
 | `QA_HUD_AUDIO=1` | Enable audio capture |
 | `QA_HUD_TTS=url` | TTS URL template (`%s` replaced with text) |
+| `QA_HUD_TTS_CACHE=0` | Don't keep TTS audio on disk |
+| `QA_HUD_VIDEO_PRESET` / `QA_HUD_VIDEO_CRF` | x264 settings for MP4s (default `veryfast` / `25`) |
 
 ## Build & Run
 

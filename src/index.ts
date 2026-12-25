@@ -35,7 +35,8 @@ export { test } from "./fixture.js";
 //   import { applyHud } from 'demowright';
 export { applyHud } from "./setup.js";
 
-export type { QaHudOptions, TtsProvider } from "./setup.js";
+export type { QaHudOptions, TtsFunction, TtsProvider } from "./setup.js";
+export { flushRenders } from "./render-queue.js";
 export { AudioWriter } from "./audio-writer.js";
 
 // Helpers — recording-only convenience functions

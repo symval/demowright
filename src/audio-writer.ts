@@ -11,6 +11,12 @@ interface TimestampedChunk {
   timestampMs: number;
 }
 
+function decodeSamples(base64: string): Float32Array {
+  // Copy: a pooled Buffer isn't necessarily aligned for a Float32Array view
+  const bytes = Uint8Array.from(Buffer.from(base64, "base64"));
+  return new Float32Array(bytes.buffer, 0, Math.floor(bytes.length / 4));
+}
+
 export class AudioWriter {
   private chunks: TimestampedChunk[] = [];
   private sampleRate = 44100;
@@ -19,15 +25,16 @@ export class AudioWriter {
 
   /**
    * Called from the browser via page.exposeFunction.
-   * Receives interleaved stereo float32 samples.
+   * Receives interleaved stereo float32 samples, either as numbers or as
+   * base64 of their little-endian bytes (what the capture script sends).
    * Each chunk is timestamped with wall-clock time so silence gaps
    * (e.g. during video pause) are preserved in the output.
    */
-  addChunk(samples: number[], sampleRate: number): void {
+  addChunk(samples: number[] | Float32Array | string, sampleRate: number): void {
     const now = Date.now();
     if (this.chunks.length === 0) this.startMs = now;
     this.sampleRate = sampleRate;
-    this.chunks.push({ samples: new Float32Array(samples), timestampMs: now });
+    this.chunks.push({ samples: typeof samples === "string" ? decodeSamples(samples) : new Float32Array(samples), timestampMs: now });
   }
 
   /** Wall-clock time when first chunk arrived */

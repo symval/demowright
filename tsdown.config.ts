@@ -13,5 +13,7 @@ export default defineConfig({
   dts: true,
   outDir: "dist",
   clean: true,
-
+  // Keep Playwright's types as imports. Bundled copies don't match the
+  // consumer's own Playwright, which breaks matchers like toHaveTitle().
+  deps: { neverBundle: [/^@playwright\//, /^playwright/] },
 });

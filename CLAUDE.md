@@ -15,6 +15,10 @@ src/
 ├── config.ts         # withDemowright() config helper
 ├── audio-capture.ts  # Browser-side Web Audio tap (monkey-patches AudioContext)
 ├── audio-writer.ts   # Node-side WAV file writer
+├── pcm-ring.ts       # Bounded buffer for the PulseAudio capture stream
+├── render-queue.ts   # Background ffmpeg queue, flushed at browser.close()
+├── tts-cache.ts      # Shared TTS fetching with memory + disk cache
+├── output-dir.ts     # Creates the output directory layout
 ├── index.ts          # Main entry point — re-exports everything
 register.cjs          # CJS preload for NODE_OPTIONS approach
 ```
